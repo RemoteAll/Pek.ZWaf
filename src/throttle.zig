@@ -381,6 +381,11 @@ pub const Throttle = struct {
     fn clientIp(self: *Throttle, c: *const zzig.web.router.Ctx) []const u8 {
         if (self.client_ip_hook) |f| return f(c.req);
         const peer = wafreq.stripPort(c.req.remote_addr orelse "");
+        // ★ 只在「TCP 对端是回环」时才采纳 XFF（与 `Waf.resolveClientIp`、
+        //   `dhrust::net::panel_auth::client_ip_behind_proxy` 同口径）：
+        //   直连公网时 X-Forwarded-For 完全由客户端自填，采纳它等于让攻击者
+        //   换着 IP 绕过黑名单与限流；末段同理（首段更不可信）。
+        if (!wafreq.isLoopback(peer)) return peer;
         if (self.trustForwardedFor()) {
             if (c.req.header("x-forwarded-for")) |xff| {
                 var last: []const u8 = "";
