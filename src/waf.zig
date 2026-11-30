@@ -493,22 +493,12 @@ pub const Waf = struct {
         }
         if (timestamp.len == 0 or nonce.len == 0 or signature.len == 0) return false;
 
-        // 与 C# / dhrust 一致：三段升序排列后拼接，SHA1，小写 hex
-        var parts = [3][]const u8{ timestamp, nonce, secret };
-        std.mem.sort([]const u8, &parts, {}, struct {
-            fn lt(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lt);
-        var hasher = std.crypto.hash.Sha1.init(.{});
-        for (parts) |p| hasher.update(p);
-        var digest: [20]u8 = undefined;
-        hasher.final(&digest);
-        var expected: [40]u8 = undefined;
-        expected = std.fmt.bytesToHex(digest, .lower);
+        // 与 C# / dhrust 一致：三段升序排列后拼接，SHA1，小写 hex。
+        // 口径实现已下沉到 `zzig.hash.sha1Canonical`（2026-11-30），这里不再手写一份。
+        const expected = zzig.hash.sha1Canonical(&.{ timestamp, nonce, secret }) catch return false;
 
         // 等长常量时间比较（复用 zzig 实现，不再手写一份）
-        return zzig.hash.constantTimeEql(expected[0..], signature);
+        return zzig.hash.constantTimeEql(&expected, signature);
     }
 
     // ————— 对外检查入口 —————
