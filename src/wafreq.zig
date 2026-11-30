@@ -143,6 +143,37 @@ pub fn stripPort(addr: []const u8) []const u8 {
     return a[0..idx];
 }
 
+/// 解析真实客户端 IP（**纯函数**，供 WAF 之外的调用方复用：限流键、票据指纹、审计）。
+///
+/// 规则（与 `dhrust::net::panel_auth::client_ip_behind_proxy` 同口径）：
+/// - 只有 `trust_forwarded` 为真**且** TCP 对端是回环（= 前面确实有本机反代）时才采纳转发头；
+/// - `x-forwarded-for` 取**末段**：首段由客户端任意伪造，取首段等于纵容绕过黑名单/限流；
+/// - 无 XFF 时回退 `x-real-ip`；都没有则用对端地址。
+///
+/// 返回的是入参的子切片（零分配），调用方不必释放。
+pub fn clientIpOf(peer: []const u8, xff: ?[]const u8, x_real_ip: ?[]const u8, trust_forwarded: bool) []const u8 {
+    const peer_ip = stripPort(peer);
+    if (!trust_forwarded or !isLoopback(peer_ip)) return peer_ip;
+
+    if (xff) |raw| {
+        var last: []const u8 = "";
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |seg| {
+            const t = std.mem.trim(u8, seg, " \t");
+            if (t.len > 0) last = t;
+        }
+        if (last.len > 0) {
+            const ip = stripPort(last);
+            if (ip.len > 0) return ip;
+        }
+    }
+    if (x_real_ip) |raw2| {
+        const ip2 = stripPort(raw2);
+        if (ip2.len > 0) return ip2;
+    }
+    return peer_ip;
+}
+
 /// 是否回环地址（含 IPv4 映射 `::ffff:127.0.0.1`）。
 pub fn isLoopback(ip_in: []const u8) bool {
     const ip = trimList(ip_in);
@@ -487,4 +518,24 @@ test "规则成员取值" {
     try std.testing.expectEqualStrings("1.2.3.4", req.member("IpAddress"));
     try std.testing.expectEqualStrings("", req.member("IpCountry"));
     try std.testing.expectEqualStrings("example.com", req.header("host").?);
+}
+
+test "clientIpOf：仅回环对端 + 信任开关才采纳转发头，且取末段" {
+    // 直连公网对端：转发头一律不采信（否则客户端可自填 IP 绕过黑名单/限流）
+    try std.testing.expectEqualStrings(
+        "8.8.8.8",
+        clientIpOf("8.8.8.8:5555", "1.2.3.4", "5.6.7.8", true),
+    );
+    try std.testing.expectEqualStrings(
+        "8.8.8.8",
+        clientIpOf("8.8.8.8:5555", "1.2.3.4", null, false),
+    );
+    // 回环对端但不信任转发头：仍用对端
+    try std.testing.expectEqualStrings("127.0.0.1", clientIpOf("127.0.0.1:9000", "1.2.3.4", null, false));
+    // 回环 + 信任：取 XFF **末段**（首段可伪造）
+    try std.testing.expectEqualStrings("203.0.113.9", clientIpOf("127.0.0.1:9000", "1.2.3.4, 203.0.113.9", null, true));
+    // XFF 缺失 → 回退 x-real-ip
+    try std.testing.expectEqualStrings("198.51.100.7", clientIpOf("::1", null, "198.51.100.7", true));
+    // 两者都没有 → 回退对端
+    try std.testing.expectEqualStrings("127.0.0.1", clientIpOf("127.0.0.1", "  ,  ", null, true));
 }

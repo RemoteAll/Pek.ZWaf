@@ -380,24 +380,15 @@ pub const Throttle = struct {
 
     fn clientIp(self: *Throttle, c: *const zzig.web.router.Ctx) []const u8 {
         if (self.client_ip_hook) |f| return f(c.req);
-        const peer = wafreq.stripPort(c.req.remote_addr orelse "");
-        // ★ 只在「TCP 对端是回环」时才采纳 XFF（与 `Waf.resolveClientIp`、
-        //   `dhrust::net::panel_auth::client_ip_behind_proxy` 同口径）：
-        //   直连公网时 X-Forwarded-For 完全由客户端自填，采纳它等于让攻击者
-        //   换着 IP 绕过黑名单与限流；末段同理（首段更不可信）。
-        if (!wafreq.isLoopback(peer)) return peer;
-        if (self.trustForwardedFor()) {
-            if (c.req.header("x-forwarded-for")) |xff| {
-                var last: []const u8 = "";
-                var it = std.mem.splitScalar(u8, xff, ',');
-                while (it.next()) |seg| {
-                    const t = std.mem.trim(u8, seg, " \t");
-                    if (t.len > 0) last = t;
-                }
-                if (last.len > 0) return wafreq.stripPort(last);
-            }
-        }
-        return peer;
+        // ★ 口径下沉到 `wafreq.clientIpOf`（2026-11-30）：只有「TCP 对端是回环」且开了
+        //   `trustForwardedFor` 才采纳 XFF 末段（首段由客户端自填，采纳它等于纵容绕过限流）。
+        //   原来这里手写了一份，现在与 `Waf.resolveClientIp`、票据指纹共用同一实现。
+        return wafreq.clientIpOf(
+            c.req.remote_addr orelse "",
+            c.req.header("x-forwarded-for"),
+            c.req.header("x-real-ip"),
+            self.trustForwardedFor(),
+        );
     }
 
     fn trustForwardedFor(self: *Throttle) bool {

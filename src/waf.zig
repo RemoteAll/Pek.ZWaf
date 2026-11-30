@@ -459,19 +459,11 @@ pub const Waf = struct {
     /// 解析真实客户端 IP：仅当「对端是回环」且开了 `trustForwardedFor` 时采纳 XFF，
     /// 且取**最后一跳**（末段）——首段完全由客户端控制，取首段等于允许伪造 IP
     /// 绕过黑名单/限流（与 `dhrust::net::panel_auth::client_ip_behind_proxy` 同口径）。
+    ///
+    /// 口径已下沉到 `wafreq.clientIpOf`（2026-11-30）：限流键 / 票据指纹 / 审计等
+    /// WAF 之外的调用方复用同一函数，不要在业务里再写一份。
     pub fn resolveClientIp(self: *Waf, peer: []const u8, xff: ?[]const u8) []const u8 {
-        const peer_ip = wafreq.stripPort(peer);
-        if (!self.trust_forwarded_for or !wafreq.isLoopback(peer_ip)) return peer_ip;
-        const raw = xff orelse return peer_ip;
-        var last: []const u8 = "";
-        var it = std.mem.splitScalar(u8, raw, ',');
-        while (it.next()) |seg| {
-            const t = std.mem.trim(u8, seg, " \t");
-            if (t.len > 0) last = t;
-        }
-        if (last.len == 0) return peer_ip;
-        const ip = wafreq.stripPort(last);
-        return if (ip.len == 0) peer_ip else ip;
+        return wafreq.clientIpOf(peer, xff, null, self.trust_forwarded_for);
     }
 
     /// 请求是否带当前可信业务签名（`TimeStamp` / `Nonce` / `Signature` 三头）。
