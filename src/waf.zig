@@ -736,8 +736,21 @@ pub const Waf = struct {
                                 .path => .path,
                                 .cmd => .cmd,
                             };
-                            var buf: [96]u8 = undefined;
-                            return self.blockedWith(g, req, stage, 403, block_kind, "{s} 特征：{s}", .{ kind.nameCn(), brief(&buf, req.path) });
+                            // 日志要能定位「到底命中了哪条特征、来自 path/query/body 哪一段」：
+                            // 原来这里打的是 `req.path`，会让人误以为路径本身被当成注入特征。
+                            const kind_mask: u8 = switch (kind) {
+                                .sqli => attack.K_SQLI,
+                                .xss => attack.K_XSS,
+                                .path => attack.K_PATH,
+                                .cmd => attack.K_CMD,
+                            };
+                            var hit_pattern: []const u8 = "?";
+                            var hit_source: []const u8 = "?";
+                            if (attack.firstHitInParts(self.gpa, &stage.attack_scratch, parts, kind_mask) catch null) |hit| {
+                                hit_pattern = hit.pattern;
+                                hit_source = if (hit.part_index) |idx| partSourceName(idx) else "拼接边界";
+                            }
+                            return self.blockedWith(g, req, stage, 403, block_kind, "{s} 特征 `{s}`（来源：{s}）", .{ kind.nameCn(), hit_pattern, hit_source });
                         },
                     }
                 }
@@ -966,6 +979,16 @@ fn middlewareWith(
 fn headerOf(headers: []const std.http.Header, name: []const u8) ?[]const u8 {
     // 单一实现：转调 `wafreq.headerOf`（本文件曾与它各写一份遍历）
     return wafreq.headerOf(headers, name);
+}
+
+/// 攻击特征扫描 `parts` 的段下标 → 日志里的来源名（`decide` 按 path/?/query/ /body 拼）。
+fn partSourceName(idx: usize) []const u8 {
+    return switch (idx) {
+        0 => "path",
+        2 => "query",
+        4 => "body",
+        else => "分隔符",
+    };
 }
 
 fn matchesAnyPrefix(prefixes: []const []const u8, path: []const u8) bool {

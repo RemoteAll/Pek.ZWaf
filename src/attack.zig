@@ -403,6 +403,76 @@ fn bitsOf(text: []const u8, mask: u8) u8 {
     return ScanIndex.scan(text, mask);
 }
 
+fn kindFromBit(bit: u8) AttackKind {
+    return switch (bit) {
+        K_SQLI => .sqli,
+        K_PATH => .path,
+        K_CMD => .cmd,
+        else => .xss,
+    };
+}
+
+/// 单条命中（在规范化文本里的位置与命中的特征串）。
+pub const TextHit = struct {
+    kind: AttackKind,
+    pattern: []const u8,
+    offset: usize,
+};
+
+/// 在已规范化文本里找第一条命中的特征（日志定位用；热路径仍走 `ScanIndex.scan`）。
+fn findHitInText(text: []const u8, mask: u8) ?TextHit {
+    if (text.len < 2) return null;
+    const last = text.len - 1;
+    var i: usize = 0;
+    while (i < last) : (i += 1) {
+        const r = ScanIndex.table.ranges[text[i]];
+        if (r.start == r.end) continue;
+        const second = text[i + 1];
+        var j: usize = r.start;
+        while (j < r.end) : (j += 1) {
+            const e = ScanIndex.table.entries[j];
+            if (e.second != second) continue;
+            if (e.kind & mask == 0) continue;
+            if (e.text.len > text.len - i) continue;
+            if (std.mem.startsWith(u8, text[i..], e.text)) {
+                return .{ .kind = kindFromBit(e.kind), .pattern = e.text, .offset = i };
+            }
+        }
+    }
+    return null;
+}
+
+/// 命中定位结果：哪类攻击、哪条特征、来自 `parts` 的哪一段。
+pub const PartHit = struct {
+    kind: AttackKind,
+    pattern: []const u8,
+    /// 命中来源的 `parts` 下标；`null` = 只有把各段拼起来才出现（跨段边界命中）。
+    part_index: ?usize,
+};
+
+/// 在 `parts` 中定位命中特征：先逐段扫（精确知道来源），再整体扫兜底。
+///
+/// **只在已经判定拦截、准备写日志时调用**，不增加放行热路径开销。
+pub fn firstHitInParts(
+    allocator: std.mem.Allocator,
+    scratch: *Scratch,
+    parts: []const []const u8,
+    mask: u8,
+) !?PartHit {
+    for (parts, 0..) |part, idx| {
+        if (part.len == 0) continue;
+        const text = try normalizePartsInto(allocator, scratch, &.{part});
+        if (findHitInText(text, mask)) |h| {
+            return .{ .kind = h.kind, .pattern = h.pattern, .part_index = idx };
+        }
+    }
+    const text = try normalizePartsInto(allocator, scratch, parts);
+    if (findHitInText(text, mask)) |h| {
+        return .{ .kind = h.kind, .pattern = h.pattern, .part_index = null };
+    }
+    return null;
+}
+
 /// 扫描多段文本，返回命中的类别位（`mask` 限定只查哪几类）。
 ///
 /// 复用 `scratch`（稳态零分配）。
@@ -544,6 +614,28 @@ test "Scratch 复用不残留" {
     try std.testing.expect(first & K_SQLI != 0);
     const second = try scanAllBitsWith(a, &scratch, "/x", "q=hello", "");
     try std.testing.expectEqual(@as(u8, 0), second);
+}
+
+test "命中定位：GetHost 正常路径/表单不误报，命中项能给出特征与来源" {
+    const a = std.testing.allocator;
+    var scratch = Scratch{};
+    defer scratch.deinit(a);
+    const ok_parts = [_][]const u8{ "/api/v1/Urls/GetHost", "?", "", " ", "Sn=SN-REG-1&RType=3&PType=2" };
+    try std.testing.expectEqual(@as(u8, 0), try scanBitsWith(a, &scratch, &ok_parts, K_ALL));
+    try std.testing.expect((try firstHitInParts(a, &scratch, &ok_parts, K_ALL)) == null);
+
+    const bad_parts = [_][]const u8{ "/api/v1/Urls/GetHost", "?", "", " ", "Sn=1' or 1=1--" };
+    const bits = try scanBitsWith(a, &scratch, &bad_parts, K_ALL);
+    try std.testing.expect(bits & K_SQLI != 0);
+    const hit = (try firstHitInParts(a, &scratch, &bad_parts, K_SQLI)).?;
+    try std.testing.expectEqual(AttackKind.sqli, hit.kind);
+    try std.testing.expectEqual(@as(?usize, 4), hit.part_index);
+    try std.testing.expectEqualStrings("' or ", hit.pattern);
+
+    // 命中在查询串时能定位到 query 段（下标 2）
+    const q_parts = [_][]const u8{ "/api/x", "?", "q=1' or 1=1--", " ", "" };
+    const qhit = (try firstHitInParts(a, &scratch, &q_parts, K_SQLI)).?;
+    try std.testing.expectEqual(@as(?usize, 2), qhit.part_index);
 }
 
 /// 对照实现：改造前「每组逐条 indexOf」的语义（只用于测试，保证新扫描器等价）。
